@@ -1,0 +1,7 @@
+# Linux control via GitHub
+# Is file me ek line me command likho, save karo.
+# Jaise: date
+# Ya: ls -la
+# VM har 15 second me check karega, command chalayega, aur output linux-control/output.txt me likh dega.
+# Pehle test ke liye neeche wali line ko uncomment mat karo, khud likho.
+date
