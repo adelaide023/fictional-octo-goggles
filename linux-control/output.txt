@@ -1,1 +1,9 @@
-Waiting for first command...
+Command: date
+Time: 2026-12-02 22:11:21 IST
+Exit: 0
+
+--- stdout ---
+Wed Dec  2 22:11:21 IST 2026
+
+--- stderr ---
+
