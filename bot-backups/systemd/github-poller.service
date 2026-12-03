@@ -1,0 +1,17 @@
+[Unit]
+Description=GitHub file-based control poller for Muse Linux
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/root/telegram-poller.env
+ExecStart=/usr/bin/python3 /home/hatch/workspace/github-control/poll.py
+WorkingDirectory=/home/hatch
+Restart=always
+RestartSec=10
+StandardOutput=append:/tmp/github-control.out
+StandardError=append:/tmp/github-control.out
+
+[Install]
+WantedBy=multi-user.target
