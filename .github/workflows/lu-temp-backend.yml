@@ -1,0 +1,95 @@
+# TEMPORARY local-AI backend for testing only.
+# Runs Ollama — the chat engine inside Locally Uncensored — with a small
+# uncensored model, and exposes it via a Cloudflare quick tunnel.
+# The Locally Uncensored desktop app itself is a Tauri GUI app and CANNOT
+# run headless on a runner, so this is its Ollama chat engine, NOT the
+# full LU app. Image/video generation is NOT possible here (no GPU).
+# The runner is ephemeral: everything dies when this job ends (~5.5h max).
+name: LU temp backend (Ollama + tunnel)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Install Ollama
+        run: curl -fsSL https://ollama.com/install.sh | sh
+
+      - name: Start Ollama
+        run: |
+          if curl -fsS http://localhost:11434/api/tags >/dev/null 2>&1; then
+            echo "Ollama already running."
+          else
+            nohup ollama serve > /tmp/ollama.log 2>&1 &
+            for i in $(seq 1 30); do
+              curl -fsS http://localhost:11434/api/tags >/dev/null 2>&1 && break
+              sleep 2
+            done
+          fi
+          curl -fsS http://localhost:11434/api/tags
+
+      - name: Pull small uncensored model (dolphin-phi, 2.7B, ~1.6 GB)
+        run: ollama pull dolphin-phi
+
+      - name: Warm up + verify the model answers
+        run: |
+          curl -fsS --max-time 240 http://localhost:11434/v1/chat/completions \
+            -H 'Content-Type: application/json' \
+            -d '{"model":"dolphin-phi","messages":[{"role":"user","content":"Say hi in one short sentence."}],"max_tokens":40,"stream":false}'
+
+      - name: Install cloudflared
+        run: |
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+          chmod +x /tmp/cloudflared
+
+      - name: Start tunnel and save its URL
+        run: |
+          nohup /tmp/cloudflared tunnel --url http://localhost:11434 > /tmp/cloudflared.log 2>&1 &
+          URL=""
+          for i in $(seq 1 60); do
+            URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' /tmp/cloudflared.log | head -1)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
+          if [ -z "$URL" ]; then echo "TUNNEL FAILED"; tail -30 /tmp/cloudflared.log; exit 1; fi
+          export TUNNEL_URL="$URL"
+          echo "TUNNEL_URL=$URL" >> "$GITHUB_ENV"
+          printf '%s' "$URL" > /tmp/lu-tunnel-url.txt
+          python3 - <<'PY'
+          import json, os
+          url = os.environ["TUNNEL_URL"]
+          info = {
+              "tunnel_url": url,
+              "api_base": url,
+              "chat_completions": url + "/v1/chat/completions",
+              "model": "dolphin-phi",
+              "backend": "ollama (chat engine inside Locally Uncensored; the LU desktop app cannot run headless)",
+              "os": "ubuntu-latest (GitHub Actions runner, CPU only, no GPU)",
+              "note": "Temporary. Dies when this job ends (~5.5h). Chat only - no image/video (needs GPU).",
+          }
+          json.dump(info, open("/tmp/lu-tunnel.json", "w"), indent=2)
+          print(open("/tmp/lu-tunnel.json").read())
+          PY
+
+      - name: Upload tunnel URL as artifact (1 day)
+        uses: actions/upload-artifact@v4
+        with:
+          name: lu-tunnel
+          path: /tmp/lu-tunnel.json
+          retention-days: 1
+
+      - name: Keep alive (~5.5h)
+        run: |
+          echo "Backend live at $TUNNEL_URL (model dolphin-phi). Keeping the runner alive ~5.5h."
+          for i in $(seq 1 33); do
+            sleep 600
+            echo "heartbeat $i/33 $(date -u +%H:%M:%S) ollama=$(curl -fsS -o /dev/null -w '%{http_code}' http://localhost:11434/api/tags || echo down)"
+          done
+          echo "Keep-alive window over, job ends, tunnel dies."
