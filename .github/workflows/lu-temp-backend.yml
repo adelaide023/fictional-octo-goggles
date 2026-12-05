@@ -49,13 +49,28 @@ jobs:
 
       - name: Start tunnel (pinggy, fallback localhost.run) and save its URL
         run: |
+          # A candidate URL is only accepted if it actually answers as Ollama
+          # (/api/tags returns JSON with "models"). This rejects look-alike
+          # links such as localhost.run's admin page (admin.localhost.run).
+          validate_url() {
+            curl -fsS --max-time 30 "$1/api/tags" 2>/dev/null | grep -q '"models"'
+          }
+          find_url() {
+            # $1 = provider suffix (pinggy.link or localhost.run)
+            local cand
+            for cand in $(grep -o "https://[a-z0-9.-]*\.$1" /tmp/tunnel.log 2>/dev/null | sort -u); do
+              case "$cand" in *admin.*) continue;; esac
+              if validate_url "$cand"; then echo "$cand"; return 0; fi
+            done
+            return 1
+          }
           URL=""
           # --- try pinggy first ---
           echo "Trying pinggy ..."
           nohup ssh -N -p 443 -R0:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes a.pinggy.io > /tmp/tunnel.log 2>&1 &
           SSHPID=$!
           for i in $(seq 1 45); do
-            URL=$(grep -o 'https://[a-z0-9-]*\.pinggy\.link' /tmp/tunnel.log | head -1)
+            URL=$(find_url "pinggy.link")
             [ -n "$URL" ] && break
             sleep 2
           done
@@ -67,7 +82,7 @@ jobs:
             nohup ssh -N -R 80:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes localhost.run > /tmp/tunnel.log 2>&1 &
             SSHPID=$!
             for i in $(seq 1 45); do
-              URL=$(grep -o 'https://[a-z0-9-]*\.localhost\.run' /tmp/tunnel.log | head -1)
+              URL=$(find_url "localhost.run")
               [ -n "$URL" ] && break
               sleep 2
             done
