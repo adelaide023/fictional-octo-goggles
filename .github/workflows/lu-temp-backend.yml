@@ -1,10 +1,13 @@
 # TEMPORARY local-AI backend for testing only.
 # Runs Ollama — the chat engine inside Locally Uncensored — with a small
-# uncensored model, and exposes it via a Cloudflare quick tunnel.
-# The Locally Uncensored desktop app itself is a Tauri GUI app and CANNOT
-# run headless on a runner, so this is its Ollama chat engine, NOT the
-# full LU app. Image/video generation is NOT possible here (no GPU).
-# The runner is ephemeral: everything dies when this job ends (~5.5h max).
+# uncensored model, and exposes it via an SSH tunnel (pinggy, fallback
+# localhost.run). The Locally Uncensored desktop app itself is a Tauri GUI
+# app and CANNOT run headless on a runner, so this is its Ollama chat
+# engine, NOT the full LU app. Image/video generation is NOT possible here
+# (no GPU). NOTE: Cloudflare quick tunnels (trycloudflare.com) are BLOCKED
+# from the bot's VM (Cloudflare flags that VM's egress IP), so they are
+# NOT used. The runner is ephemeral: everything dies when this job ends
+# (~5.5h max).
 name: LU temp backend (Ollama + tunnel)
 
 on:
@@ -44,21 +47,33 @@ jobs:
             -H 'Content-Type: application/json' \
             -d '{"model":"dolphin-phi","messages":[{"role":"user","content":"Say hi in one short sentence."}],"max_tokens":40,"stream":false}'
 
-      - name: Install cloudflared
+      - name: Start tunnel (pinggy, fallback localhost.run) and save its URL
         run: |
-          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
-          chmod +x /tmp/cloudflared
-
-      - name: Start tunnel and save its URL
-        run: |
-          nohup /tmp/cloudflared tunnel --url http://localhost:11434 > /tmp/cloudflared.log 2>&1 &
           URL=""
-          for i in $(seq 1 60); do
-            URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' /tmp/cloudflared.log | head -1)
+          # --- try pinggy first ---
+          echo "Trying pinggy ..."
+          nohup ssh -N -p 443 -R0:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes a.pinggy.io > /tmp/tunnel.log 2>&1 &
+          SSHPID=$!
+          for i in $(seq 1 45); do
+            URL=$(grep -o 'https://[a-z0-9-]*\.pinggy\.link' /tmp/tunnel.log | head -1)
             [ -n "$URL" ] && break
             sleep 2
           done
-          if [ -z "$URL" ]; then echo "TUNNEL FAILED"; tail -30 /tmp/cloudflared.log; exit 1; fi
+          if [ -n "$URL" ]; then echo "Tunnel up via pinggy: $URL"; fi
+          # --- fallback: localhost.run ---
+          if [ -z "$URL" ]; then
+            echo "pinggy failed, killing ssh ($SSHPID) and trying localhost.run ..."
+            kill $SSHPID 2>/dev/null; sleep 2
+            nohup ssh -N -R 80:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes localhost.run > /tmp/tunnel.log 2>&1 &
+            SSHPID=$!
+            for i in $(seq 1 45); do
+              URL=$(grep -o 'https://[a-z0-9-]*\.localhost\.run' /tmp/tunnel.log | head -1)
+              [ -n "$URL" ] && break
+              sleep 2
+            done
+            if [ -n "$URL" ]; then echo "Tunnel up via localhost.run: $URL"; fi
+          fi
+          if [ -z "$URL" ]; then echo "TUNNEL FAILED"; tail -40 /tmp/tunnel.log; exit 1; fi
           export TUNNEL_URL="$URL"
           echo "TUNNEL_URL=$URL" >> "$GITHUB_ENV"
           printf '%s' "$URL" > /tmp/lu-tunnel-url.txt
