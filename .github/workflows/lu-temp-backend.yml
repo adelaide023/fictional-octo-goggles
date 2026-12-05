@@ -49,6 +49,11 @@ jobs:
 
       - name: Start tunnel (pinggy, fallback localhost.run) and save its URL
         run: |
+          # NOTE: GitHub runs steps with `bash -e`; a helper returning non-zero
+          # (e.g. "no URL yet") would kill the whole step instantly. Disable
+          # errexit here — the explicit `[ -n "$URL" ]` checks and the final
+          # `exit 1` control the outcome instead.
+          set +e
           # A candidate URL is only accepted if it actually answers as Ollama
           # (/api/tags returns JSON with "models"). This rejects look-alike
           # links such as localhost.run's admin page (admin.localhost.run).
@@ -70,7 +75,7 @@ jobs:
           nohup ssh -N -p 443 -R0:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes a.pinggy.io > /tmp/tunnel.log 2>&1 &
           SSHPID=$!
           for i in $(seq 1 45); do
-            URL=$(find_url "pinggy.link")
+            URL=$(find_url "pinggy.link" || true)
             [ -n "$URL" ] && break
             sleep 2
           done
@@ -82,7 +87,7 @@ jobs:
             nohup ssh -N -R 80:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes localhost.run > /tmp/tunnel.log 2>&1 &
             SSHPID=$!
             for i in $(seq 1 45); do
-              URL=$(find_url "localhost.run")
+              URL=$(find_url "localhost.run" || true)
               [ -n "$URL" ] && break
               sleep 2
             done
