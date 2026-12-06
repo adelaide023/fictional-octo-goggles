@@ -6,12 +6,12 @@
 # full LU app. Image/video generation is NOT possible here (no GPU).
 # NOTE: Cloudflare quick tunnels (trycloudflare.com) are BLOCKED from the
 # bot's VM (Cloudflare flags that VM's egress IP), so they are NOT used.
-# NOTE 2: The tunnel URL is NOT validated from the runner. The runner's
-# datacenter IP is blocked/rate-limited by the tunnel providers
-# (localtunnel returned HTTP 403 to the runner's own validation curls),
-# so runner-side validation rejects good tunnels. The URL is verified
-# from the bot's VM afterwards — that is the real consumer. Only the
-# admin-page look-alike (admin.localhost.run) is excluded here.
+# NOTE 2: localtunnel (loca.lt) IS blocked from the bot's VM too — a
+# captured loca.lt URL returns HTTP 000 (no response) from the bot's VM
+# (run 47587749082, verified 4x). So localtunnel is LAST here.
+# localhost.run and pinggy homepages ARE reachable from the bot's VM
+# (HTTP 200), so they are tried FIRST — their tunnel subdomains may be
+# reachable too. The URL is verified from the bot's VM afterwards.
 # The runner is ephemeral: everything dies when this job ends (~5.5h max).
 name: LU temp backend (Ollama + tunnel)
 
@@ -60,6 +60,8 @@ jobs:
           # `exit 1` control the outcome instead.
           # Helpers echo ONLY the URL to stdout (the caller captures stdout
           # into the URL variable); diagnostics go to stderr.
+          # Provider order: localhost.run, then pinggy, then localtunnel
+          # (localtunnel is blocked from the bot's VM, so it is last).
           set +e
           find_url() {
             # $1 = log file, $2 = provider suffix; echoes ONLY the URL.
@@ -82,23 +84,15 @@ jobs:
             return 1
           }
           URL=""
-          # --- 1) localtunnel (most reliable URL capture) ---
-          echo "Trying localtunnel ..."
-          nohup npx --yes localtunnel --port 11434 > /tmp/tunnel-lt.log 2>&1 &
-          LT_PID=$!
-          URL=$(wait_for_url /tmp/tunnel-lt.log "loca.lt" || true)
-          if [ -n "$URL" ]; then echo "Tunnel URL (localtunnel): $URL"; fi
-          # --- 2) localhost.run (needs an SSH keypair; anonymous is flaky) ---
-          if [ -z "$URL" ]; then
-            echo "localtunnel failed, killing it ($LT_PID) and trying localhost.run ..."
-            kill $LT_PID 2>/dev/null; sleep 2
-            ssh-keygen -t ed25519 -N "" -f /tmp/lr_key -q
-            nohup ssh -N -i /tmp/lr_key -R 80:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes localhost.run > /tmp/tunnel-lr.log 2>&1 &
-            SSHPID=$!
-            URL=$(wait_for_url /tmp/tunnel-lr.log "localhost.run" || true)
-            if [ -n "$URL" ]; then echo "Tunnel URL (localhost.run): $URL"; fi
-          fi
-          # --- 3) pinggy ---
+          # --- 1) localhost.run (keypair; anonymous is flaky) ---
+          echo "Trying localhost.run ..."
+          ssh-keygen -t ed25519 -N "" -f /tmp/lr_key -q
+          nohup ssh -N -i /tmp/lr_key -R 80:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes localhost.run > /tmp/tunnel-lr.log 2>&1 &
+          SSHPID=$!
+          URL=$(wait_for_url /tmp/tunnel-lr.log "localhost.run" || true)
+          if [ -n "$URL" ]; then echo "Tunnel URL (localhost.run): $URL"; fi
+          if [ -z "$URL" ]; then echo "localhost.run log so far:"; cat /tmp/tunnel-lr.log; echo "(ssh pid $SSHPID alive: $(kill -0 $SSHPID 2>/dev/null && echo yes || echo no))"; fi
+          # --- 2) pinggy ---
           if [ -z "$URL" ]; then
             echo "localhost.run failed, killing ssh ($SSHPID) and trying pinggy ..."
             kill $SSHPID 2>/dev/null; sleep 2
@@ -106,12 +100,22 @@ jobs:
             SSHPID=$!
             URL=$(wait_for_url /tmp/tunnel-pinggy.log "pinggy.link" || true)
             if [ -n "$URL" ]; then echo "Tunnel URL (pinggy): $URL"; fi
+            if [ -z "$URL" ]; then echo "pinggy log so far:"; cat /tmp/tunnel-pinggy.log; echo "(ssh pid $SSHPID alive: $(kill -0 $SSHPID 2>/dev/null && echo yes || echo no))"; fi
+          fi
+          # --- 3) localtunnel (LAST: blocked from the bot's VM) ---
+          if [ -z "$URL" ]; then
+            echo "pinggy failed, killing ssh ($SSHPID) and trying localtunnel (last resort) ..."
+            kill $SSHPID 2>/dev/null; sleep 2
+            nohup npx --yes localtunnel --port 11434 > /tmp/tunnel-lt.log 2>&1 &
+            LT_PID=$!
+            URL=$(wait_for_url /tmp/tunnel-lt.log "loca.lt" || true)
+            if [ -n "$URL" ]; then echo "Tunnel URL (localtunnel): $URL"; fi
           fi
           if [ -z "$URL" ]; then
             echo "TUNNEL FAILED — logs:"
-            echo "--- localtunnel ---"; tail -20 /tmp/tunnel-lt.log
             echo "--- localhost.run ---"; tail -20 /tmp/tunnel-lr.log
             echo "--- pinggy ---"; tail -20 /tmp/tunnel-pinggy.log
+            echo "--- localtunnel ---"; tail -20 /tmp/tunnel-lt.log
             exit 1
           fi
           export TUNNEL_URL="$URL"
