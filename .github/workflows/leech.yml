@@ -1,0 +1,70 @@
+name: Leech (over 500 MB only)
+
+# Temporary large-file leech: download on the GitHub runner and upload
+# straight to Telegram. The VM is bypassed entirely.
+# Triggered manually with a URL. Job ends as soon as upload finishes.
+# NEVER uses actions/upload-artifact (free account storage is only 500 MB).
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Direct download URL (file must be over 500 MB)"
+        required: true
+        type: string
+
+jobs:
+  leech:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2
+          python3 -m pip install --quiet pyrogram tgcrypto
+
+      - name: Download with aria2
+        run: |
+          set -e
+          mkdir -p dl
+          cd dl
+          START=$(date +%s)
+          aria2c -x16 -s16 -k1M --max-connection-per-server=16 --console-log-level=warn --summary-interval=30 "${{ inputs.url }}"
+          END=$(date +%s)
+          echo "DOWNLOAD_SECONDS=$((END - START))"
+          echo "DOWNLOAD_SECONDS=$((END - START))" >> "$GITHUB_ENV"
+          FILE=$(ls -S | head -1)
+          echo "FILE=$FILE" >> "$GITHUB_ENV"
+          echo "SIZE_BYTES=$(stat -c%s "$FILE")" >> "$GITHUB_ENV"
+          ls -lh
+
+      - name: Upload to Telegram (user account)
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION }}
+          TARGET_CHAT_ID: ${{ secrets.TARGET_CHAT_ID }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, time
+          from pyrogram import Client
+          api_id = int(os.environ["TELEGRAM_API_ID"])
+          api_hash = os.environ["TELEGRAM_API_HASH"]
+          session = os.environ["TELEGRAM_SESSION"]
+          target = int(os.environ["TARGET_CHAT_ID"])
+          fname = os.environ["FILE"]
+          path = os.path.join("dl", fname)
+          size = os.path.getsize(path)
+          print(f"Uploading {fname} ({size} bytes, {size/1024/1024:.0f} MB) to chat {target}", flush=True)
+          app = Client("gh-leech", api_id=api_id, api_hash=api_hash,
+                       session_string=session, in_memory=True)
+          t0 = time.time()
+          with app:
+              app.send_document(target, path,
+                                caption=f"Leeched via GitHub Actions: {fname} ({size/1024/1024:.0f} MB)")
+          print(f"UPLOAD_SECONDS={time.time() - t0:.0f}", flush=True)
+          PYEOF
+
+      - name: Done
+        run: echo "Download + upload finished. Job ends now, nothing left running."
