@@ -58,24 +58,40 @@ jobs:
           # links such as localhost.run's admin page (admin.localhost.run).
           # The Bypass-Tunnel-Reminder header skips localtunnel's interstitial
           # page; other providers ignore the unknown header.
+          # IMPORTANT: validate only a few times, not on every poll — hammering
+          # the tunnel with a curl every 2s can trip the provider's rate limit.
           validate_url() {
-            curl -fsS --max-time 30 -H "Bypass-Tunnel-Reminder: true" "$1/api/tags" 2>/dev/null | grep -q '"models"'
-          }
-          find_url() {
-            # $1 = log file, $2 = provider suffix
-            local cand
-            for cand in $(grep -o "https://[a-z0-9.-]*\.$2" "$1" 2>/dev/null | sort -u); do
-              case "$cand" in *admin.*) continue;; esac
-              if validate_url "$cand"; then echo "$cand"; return 0; fi
+            local i
+            for i in 1 2 3; do
+              if curl -fsS --max-time 20 -H "Bypass-Tunnel-Reminder: true" "$1/api/tags" 2>/dev/null | grep -q '"models"'; then
+                return 0
+              fi
+              sleep 5
             done
             return 1
           }
-          wait_for_url() {
-            # $1 = log file, $2 = provider suffix; waits up to ~90s
-            local i u
+          find_url() {
+            # $1 = log file, $2 = provider suffix; grep only, no validation
+            local cand
+            for cand in $(grep -o "https://[a-z0-9.-]*\.$2" "$1" 2>/dev/null | sort -u); do
+              case "$cand" in *admin.*) continue;; esac
+              echo "$cand"; return 0
+            done
+            return 1
+          }
+          try_provider() {
+            # $1 = log file, $2 = provider suffix; wait for a URL, then
+            # validate it (a few attempts). Echoes the URL on success.
+            local i cand
             for i in $(seq 1 45); do
-              u=$(find_url "$1" "$2" || true)
-              if [ -n "$u" ]; then echo "$u"; return 0; fi
+              cand=$(find_url "$1" "$2" || true)
+              if [ -n "$cand" ]; then
+                echo "found candidate $cand, validating ..."
+                sleep 5
+                if validate_url "$cand"; then echo "$cand"; return 0; fi
+                echo "candidate $cand did not validate as Ollama"
+                return 1
+              fi
               sleep 2
             done
             return 1
@@ -85,7 +101,7 @@ jobs:
           echo "Trying localtunnel ..."
           nohup npx --yes localtunnel --port 11434 > /tmp/tunnel-lt.log 2>&1 &
           LT_PID=$!
-          URL=$(wait_for_url /tmp/tunnel-lt.log "loca.lt" || true)
+          URL=$(try_provider /tmp/tunnel-lt.log "loca.lt" || true)
           if [ -n "$URL" ]; then echo "Tunnel up via localtunnel: $URL"; fi
           # --- 2) localhost.run (needs an SSH keypair; anonymous is flaky) ---
           if [ -z "$URL" ]; then
@@ -94,7 +110,7 @@ jobs:
             ssh-keygen -t ed25519 -N "" -f /tmp/lr_key -q
             nohup ssh -N -i /tmp/lr_key -R 80:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes localhost.run > /tmp/tunnel-lr.log 2>&1 &
             SSHPID=$!
-            URL=$(wait_for_url /tmp/tunnel-lr.log "localhost.run" || true)
+            URL=$(try_provider /tmp/tunnel-lr.log "localhost.run" || true)
             if [ -n "$URL" ]; then echo "Tunnel up via localhost.run: $URL"; fi
           fi
           # --- 3) pinggy ---
@@ -103,7 +119,7 @@ jobs:
             kill $SSHPID 2>/dev/null; sleep 2
             nohup ssh -N -p 443 -R0:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes a.pinggy.io > /tmp/tunnel-pinggy.log 2>&1 &
             SSHPID=$!
-            URL=$(wait_for_url /tmp/tunnel-pinggy.log "pinggy.link" || true)
+            URL=$(try_provider /tmp/tunnel-pinggy.log "pinggy.link" || true)
             if [ -n "$URL" ]; then echo "Tunnel up via pinggy: $URL"; fi
           fi
           if [ -z "$URL" ]; then
