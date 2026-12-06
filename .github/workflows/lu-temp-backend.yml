@@ -1,11 +1,17 @@
 # TEMPORARY local-AI backend for testing only.
 # Runs Ollama — the chat engine inside Locally Uncensored — with a small
-# uncensored model, and exposes it via an SSH/Node tunnel.
+# uncensored model, and exposes it via a tunnel.
 # The Locally Uncensored desktop app itself is a Tauri GUI app and CANNOT
 # run headless on a runner, so this is its Ollama chat engine, NOT the
 # full LU app. Image/video generation is NOT possible here (no GPU).
 # NOTE: Cloudflare quick tunnels (trycloudflare.com) are BLOCKED from the
 # bot's VM (Cloudflare flags that VM's egress IP), so they are NOT used.
+# NOTE 2: The tunnel URL is NOT validated from the runner. The runner's
+# datacenter IP is blocked/rate-limited by the tunnel providers
+# (localtunnel returned HTTP 403 to the runner's own validation curls),
+# so runner-side validation rejects good tunnels. The URL is verified
+# from the bot's VM afterwards — that is the real consumer. Only the
+# admin-page look-alike (admin.localhost.run) is excluded here.
 # The runner is ephemeral: everything dies when this job ends (~5.5h max).
 name: LU temp backend (Ollama + tunnel)
 
@@ -46,37 +52,17 @@ jobs:
             -H 'Content-Type: application/json' \
             -d '{"model":"dolphin-phi","messages":[{"role":"user","content":"Say hi in one short sentence."}],"max_tokens":40,"stream":false}'
 
-      - name: Start tunnel and save its URL (validated)
+      - name: Start tunnel and save its URL
         run: |
           # NOTE: GitHub runs steps with `bash -e`; a helper returning non-zero
           # (e.g. "no URL yet") would kill the whole step instantly. Disable
           # errexit here — the explicit `[ -n "$URL" ]` checks and the final
           # `exit 1` control the outcome instead.
+          # Helpers echo ONLY the URL to stdout (the caller captures stdout
+          # into the URL variable); diagnostics go to stderr.
           set +e
-          # A candidate URL is only accepted if it actually answers as Ollama
-          # (/api/tags returns JSON with "models"). This rejects look-alike
-          # links such as localhost.run's admin page (admin.localhost.run).
-          # The Bypass-Tunnel-Reminder header skips localtunnel's interstitial
-          # page; other providers ignore the unknown header.
-          # IMPORTANT: diagnostics go to STDERR, not stdout — the caller
-          # captures stdout into the URL variable, so any echo on stdout
-          # would corrupt the URL (this broke the previous run: the
-          # "did not validate" message became the tunnel URL).
-          # Validate only a few times, not on every poll — hammering the
-          # tunnel with a curl every 2s can trip the provider's rate limit.
-          validate_url() {
-            local i body code
-            for i in 1 2 3; do
-              body=$(curl -fsS --max-time 20 -H "Bypass-Tunnel-Reminder: true" "$1/api/tags" 2>/dev/null || true)
-              if echo "$body" | grep -q '"models"'; then return 0; fi
-              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -H "Bypass-Tunnel-Reminder: true" "$1/api/tags" 2>/dev/null || echo 000)
-              echo "  validate attempt $i for $1: http=$code body_head=$(echo "$body" | head -c 150)" >&2
-              sleep 5
-            done
-            return 1
-          }
           find_url() {
-            # $1 = log file, $2 = provider suffix; grep only, no validation
+            # $1 = log file, $2 = provider suffix; echoes ONLY the URL.
             local cand
             for cand in $(grep -o "https://[a-z0-9.-]*\.$2" "$1" 2>/dev/null | sort -u); do
               case "$cand" in *admin.*) continue;; esac
@@ -84,19 +70,13 @@ jobs:
             done
             return 1
           }
-          try_provider() {
-            # $1 = log file, $2 = provider suffix; wait for a URL, then
-            # validate it (a few attempts). Echoes ONLY the URL on success.
-            local i cand
+          wait_for_url() {
+            # $1 = log file, $2 = provider suffix; waits up to ~90s.
+            # Echoes ONLY the URL on success.
+            local i u
             for i in $(seq 1 45); do
-              cand=$(find_url "$1" "$2" || true)
-              if [ -n "$cand" ]; then
-                echo "found candidate $cand, validating ..." >&2
-                sleep 5
-                if validate_url "$cand"; then echo "$cand"; return 0; fi
-                echo "candidate $cand did not validate as Ollama" >&2
-                return 1
-              fi
+              u=$(find_url "$1" "$2" || true)
+              if [ -n "$u" ]; then echo "$u"; return 0; fi
               sleep 2
             done
             return 1
@@ -106,8 +86,8 @@ jobs:
           echo "Trying localtunnel ..."
           nohup npx --yes localtunnel --port 11434 > /tmp/tunnel-lt.log 2>&1 &
           LT_PID=$!
-          URL=$(try_provider /tmp/tunnel-lt.log "loca.lt" || true)
-          if [ -n "$URL" ]; then echo "Tunnel up via localtunnel: $URL"; fi
+          URL=$(wait_for_url /tmp/tunnel-lt.log "loca.lt" || true)
+          if [ -n "$URL" ]; then echo "Tunnel URL (localtunnel): $URL"; fi
           # --- 2) localhost.run (needs an SSH keypair; anonymous is flaky) ---
           if [ -z "$URL" ]; then
             echo "localtunnel failed, killing it ($LT_PID) and trying localhost.run ..."
@@ -115,8 +95,8 @@ jobs:
             ssh-keygen -t ed25519 -N "" -f /tmp/lr_key -q
             nohup ssh -N -i /tmp/lr_key -R 80:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes localhost.run > /tmp/tunnel-lr.log 2>&1 &
             SSHPID=$!
-            URL=$(try_provider /tmp/tunnel-lr.log "localhost.run" || true)
-            if [ -n "$URL" ]; then echo "Tunnel up via localhost.run: $URL"; fi
+            URL=$(wait_for_url /tmp/tunnel-lr.log "localhost.run" || true)
+            if [ -n "$URL" ]; then echo "Tunnel URL (localhost.run): $URL"; fi
           fi
           # --- 3) pinggy ---
           if [ -z "$URL" ]; then
@@ -124,14 +104,14 @@ jobs:
             kill $SSHPID 2>/dev/null; sleep 2
             nohup ssh -N -p 443 -R0:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes a.pinggy.io > /tmp/tunnel-pinggy.log 2>&1 &
             SSHPID=$!
-            URL=$(try_provider /tmp/tunnel-pinggy.log "pinggy.link" || true)
-            if [ -n "$URL" ]; then echo "Tunnel up via pinggy: $URL"; fi
+            URL=$(wait_for_url /tmp/tunnel-pinggy.log "pinggy.link" || true)
+            if [ -n "$URL" ]; then echo "Tunnel URL (pinggy): $URL"; fi
           fi
           if [ -z "$URL" ]; then
             echo "TUNNEL FAILED — logs:"
-            echo "--- localtunnel ---"; tail -30 /tmp/tunnel-lt.log
-            echo "--- localhost.run ---"; tail -30 /tmp/tunnel-lr.log
-            echo "--- pinggy ---"; tail -30 /tmp/tunnel-pinggy.log
+            echo "--- localtunnel ---"; tail -20 /tmp/tunnel-lt.log
+            echo "--- localhost.run ---"; tail -20 /tmp/tunnel-lr.log
+            echo "--- pinggy ---"; tail -20 /tmp/tunnel-pinggy.log
             exit 1
           fi
           export TUNNEL_URL="$URL"
