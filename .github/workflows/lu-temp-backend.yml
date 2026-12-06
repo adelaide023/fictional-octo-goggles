@@ -58,14 +58,19 @@ jobs:
           # links such as localhost.run's admin page (admin.localhost.run).
           # The Bypass-Tunnel-Reminder header skips localtunnel's interstitial
           # page; other providers ignore the unknown header.
-          # IMPORTANT: validate only a few times, not on every poll — hammering
-          # the tunnel with a curl every 2s can trip the provider's rate limit.
+          # IMPORTANT: diagnostics go to STDERR, not stdout — the caller
+          # captures stdout into the URL variable, so any echo on stdout
+          # would corrupt the URL (this broke the previous run: the
+          # "did not validate" message became the tunnel URL).
+          # Validate only a few times, not on every poll — hammering the
+          # tunnel with a curl every 2s can trip the provider's rate limit.
           validate_url() {
-            local i
+            local i body code
             for i in 1 2 3; do
-              if curl -fsS --max-time 20 -H "Bypass-Tunnel-Reminder: true" "$1/api/tags" 2>/dev/null | grep -q '"models"'; then
-                return 0
-              fi
+              body=$(curl -fsS --max-time 20 -H "Bypass-Tunnel-Reminder: true" "$1/api/tags" 2>/dev/null || true)
+              if echo "$body" | grep -q '"models"'; then return 0; fi
+              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -H "Bypass-Tunnel-Reminder: true" "$1/api/tags" 2>/dev/null || echo 000)
+              echo "  validate attempt $i for $1: http=$code body_head=$(echo "$body" | head -c 150)" >&2
               sleep 5
             done
             return 1
@@ -81,15 +86,15 @@ jobs:
           }
           try_provider() {
             # $1 = log file, $2 = provider suffix; wait for a URL, then
-            # validate it (a few attempts). Echoes the URL on success.
+            # validate it (a few attempts). Echoes ONLY the URL on success.
             local i cand
             for i in $(seq 1 45); do
               cand=$(find_url "$1" "$2" || true)
               if [ -n "$cand" ]; then
-                echo "found candidate $cand, validating ..."
+                echo "found candidate $cand, validating ..." >&2
                 sleep 5
                 if validate_url "$cand"; then echo "$cand"; return 0; fi
-                echo "candidate $cand did not validate as Ollama"
+                echo "candidate $cand did not validate as Ollama" >&2
                 return 1
               fi
               sleep 2
