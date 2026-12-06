@@ -1,13 +1,12 @@
 # TEMPORARY local-AI backend for testing only.
 # Runs Ollama — the chat engine inside Locally Uncensored — with a small
-# uncensored model, and exposes it via an SSH tunnel (pinggy, fallback
-# localhost.run). The Locally Uncensored desktop app itself is a Tauri GUI
-# app and CANNOT run headless on a runner, so this is its Ollama chat
-# engine, NOT the full LU app. Image/video generation is NOT possible here
-# (no GPU). NOTE: Cloudflare quick tunnels (trycloudflare.com) are BLOCKED
-# from the bot's VM (Cloudflare flags that VM's egress IP), so they are
-# NOT used. The runner is ephemeral: everything dies when this job ends
-# (~5.5h max).
+# uncensored model, and exposes it via an SSH/Node tunnel.
+# The Locally Uncensored desktop app itself is a Tauri GUI app and CANNOT
+# run headless on a runner, so this is its Ollama chat engine, NOT the
+# full LU app. Image/video generation is NOT possible here (no GPU).
+# NOTE: Cloudflare quick tunnels (trycloudflare.com) are BLOCKED from the
+# bot's VM (Cloudflare flags that VM's egress IP), so they are NOT used.
+# The runner is ephemeral: everything dies when this job ends (~5.5h max).
 name: LU temp backend (Ollama + tunnel)
 
 on:
@@ -47,7 +46,7 @@ jobs:
             -H 'Content-Type: application/json' \
             -d '{"model":"dolphin-phi","messages":[{"role":"user","content":"Say hi in one short sentence."}],"max_tokens":40,"stream":false}'
 
-      - name: Start tunnel (pinggy, fallback localhost.run) and save its URL
+      - name: Start tunnel and save its URL (validated)
         run: |
           # NOTE: GitHub runs steps with `bash -e`; a helper returning non-zero
           # (e.g. "no URL yet") would kill the whole step instantly. Disable
@@ -61,39 +60,57 @@ jobs:
             curl -fsS --max-time 30 "$1/api/tags" 2>/dev/null | grep -q '"models"'
           }
           find_url() {
-            # $1 = provider suffix (pinggy.link or localhost.run)
+            # $1 = log file, $2 = provider suffix
             local cand
-            for cand in $(grep -o "https://[a-z0-9.-]*\.$1" /tmp/tunnel.log 2>/dev/null | sort -u); do
+            for cand in $(grep -o "https://[a-z0-9.-]*\.$2" "$1" 2>/dev/null | sort -u); do
               case "$cand" in *admin.*) continue;; esac
               if validate_url "$cand"; then echo "$cand"; return 0; fi
             done
             return 1
           }
-          URL=""
-          # --- try pinggy first ---
-          echo "Trying pinggy ..."
-          nohup ssh -N -p 443 -R0:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes a.pinggy.io > /tmp/tunnel.log 2>&1 &
-          SSHPID=$!
-          for i in $(seq 1 45); do
-            URL=$(find_url "pinggy.link" || true)
-            [ -n "$URL" ] && break
-            sleep 2
-          done
-          if [ -n "$URL" ]; then echo "Tunnel up via pinggy: $URL"; fi
-          # --- fallback: localhost.run ---
-          if [ -z "$URL" ]; then
-            echo "pinggy failed, killing ssh ($SSHPID) and trying localhost.run ..."
-            kill $SSHPID 2>/dev/null; sleep 2
-            nohup ssh -N -R 80:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes localhost.run > /tmp/tunnel.log 2>&1 &
-            SSHPID=$!
+          wait_for_url() {
+            # $1 = log file, $2 = provider suffix; waits up to ~90s
+            local i u
             for i in $(seq 1 45); do
-              URL=$(find_url "localhost.run" || true)
-              [ -n "$URL" ] && break
+              u=$(find_url "$1" "$2" || true)
+              if [ -n "$u" ]; then echo "$u"; return 0; fi
               sleep 2
             done
-            if [ -n "$URL" ]; then echo "Tunnel up via localhost.run: $URL"; fi
+            return 1
+          }
+          URL=""
+          # --- 1) localhost.run (needs an SSH keypair; anonymous is flaky) ---
+          echo "Trying localhost.run ..."
+          ssh-keygen -t ed25519 -N "" -f /tmp/lr_key -q
+          nohup ssh -N -i /tmp/lr_key -R 80:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes localhost.run > /tmp/tunnel-lr.log 2>&1 &
+          SSHPID=$!
+          URL=$(wait_for_url /tmp/tunnel-lr.log "localhost.run" || true)
+          if [ -n "$URL" ]; then echo "Tunnel up via localhost.run: $URL"; fi
+          # --- 2) pinggy ---
+          if [ -z "$URL" ]; then
+            echo "localhost.run failed, killing ssh ($SSHPID) and trying pinggy ..."
+            kill $SSHPID 2>/dev/null; sleep 2
+            nohup ssh -N -p 443 -R0:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes a.pinggy.io > /tmp/tunnel-pinggy.log 2>&1 &
+            SSHPID=$!
+            URL=$(wait_for_url /tmp/tunnel-pinggy.log "pinggy.link" || true)
+            if [ -n "$URL" ]; then echo "Tunnel up via pinggy: $URL"; fi
           fi
-          if [ -z "$URL" ]; then echo "TUNNEL FAILED"; tail -40 /tmp/tunnel.log; exit 1; fi
+          # --- 3) localtunnel (npx) ---
+          if [ -z "$URL" ]; then
+            echo "pinggy failed, killing ssh ($SSHPID) and trying localtunnel ..."
+            kill $SSHPID 2>/dev/null; sleep 2
+            nohup npx --yes localtunnel --port 11434 > /tmp/tunnel-lt.log 2>&1 &
+            LT_PID=$!
+            URL=$(wait_for_url /tmp/tunnel-lt.log "loca.lt" || true)
+            if [ -n "$URL" ]; then echo "Tunnel up via localtunnel: $URL"; fi
+          fi
+          if [ -z "$URL" ]; then
+            echo "TUNNEL FAILED — logs:"
+            echo "--- localhost.run ---"; tail -30 /tmp/tunnel-lr.log
+            echo "--- pinggy ---"; tail -30 /tmp/tunnel-pinggy.log
+            echo "--- localtunnel ---"; tail -30 /tmp/tunnel-lt.log
+            exit 1
+          fi
           export TUNNEL_URL="$URL"
           echo "TUNNEL_URL=$URL" >> "$GITHUB_ENV"
           printf '%s' "$URL" > /tmp/lu-tunnel-url.txt
