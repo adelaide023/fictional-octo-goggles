@@ -30,7 +30,17 @@ jobs:
           mkdir -p dl
           cd dl
           START=$(date +%s)
-          aria2c -x16 -s16 -k1M --max-connection-per-server=16 --console-log-level=warn --summary-interval=30 "${{ inputs.url }}"
+          OK=0
+          for attempt in 1 2 3; do
+            echo "Download attempt $attempt"
+            if aria2c -x16 -s16 -k1M --max-connection-per-server=16 --async-dns=false --console-log-level=warn --summary-interval=30 "${{ inputs.url }}"; then
+              OK=1
+              break
+            fi
+            echo "Attempt $attempt failed, retrying in 10s..."
+            sleep 10
+          done
+          if [ "$OK" != "1" ]; then echo "Download failed after 3 attempts"; exit 1; fi
           END=$(date +%s)
           echo "DOWNLOAD_SECONDS=$((END - START))"
           echo "DOWNLOAD_SECONDS=$((END - START))" >> "$GITHUB_ENV"
