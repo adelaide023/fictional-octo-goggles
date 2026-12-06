@@ -10,8 +10,12 @@
 # captured loca.lt URL returns HTTP 000 (no response) from the bot's VM
 # (run 47587749082, verified 4x). So localtunnel is LAST here.
 # localhost.run and pinggy homepages ARE reachable from the bot's VM
-# (HTTP 200), so they are tried FIRST — their tunnel subdomains may be
-# reachable too. The URL is verified from the bot's VM afterwards.
+# (HTTP 200), so they are tried after ngrok — their tunnel subdomains may
+# be reachable too. The URL is verified from the bot's VM afterwards.
+# NOTE 3: ngrok is FIRST (user supplied NGROK_AUTHTOKEN as a repo secret).
+# ngrok domains are reachable from the bot's VM, so this is the most
+# robust provider. Falls back to localhost.run / pinggy / localtunnel
+# if ngrok fails or the secret is missing.
 # The runner is ephemeral: everything dies when this job ends (~5.5h max).
 name: LU temp backend (Ollama + tunnel)
 
@@ -53,6 +57,8 @@ jobs:
             -d '{"model":"dolphin-phi","messages":[{"role":"user","content":"Say hi in one short sentence."}],"max_tokens":40,"stream":false}'
 
       - name: Start tunnel and save its URL
+        env:
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
         run: |
           # NOTE: GitHub runs steps with `bash -e`; a helper returning non-zero
           # (e.g. "no URL yet") would kill the whole step instantly. Disable
@@ -84,14 +90,34 @@ jobs:
             return 1
           }
           URL=""
+          # --- 0) ngrok (FIRST: user-supplied authtoken; ngrok domains work from the bot's VM) ---
+          if [ -n "$NGROK_AUTHTOKEN" ]; then
+            echo "Trying ngrok ..."
+            curl -fsSL https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz -o /tmp/ngrok.tgz
+            tar -xzf /tmp/ngrok.tgz -C /tmp
+            /tmp/ngrok authtoken "$NGROK_AUTHTOKEN" > /tmp/ngrok-auth.log 2>&1
+            nohup /tmp/ngrok http 11434 --log=stdout > /tmp/tunnel-ngrok.log 2>&1 &
+            NG_PID=$!
+            for i in $(seq 1 30); do
+              URL=$(curl -fsS http://localhost:4040/api/tunnels 2>/dev/null | python3 -c "import sys,json; d=json.load(sys.stdin); print(next((t['public_url'] for t in d.get('tunnels',[]) if t.get('public_url','').startswith('https://')),''))" 2>/dev/null || true)
+              if [ -n "$URL" ]; then break; fi
+              sleep 2
+            done
+            if [ -n "$URL" ]; then echo "Tunnel URL (ngrok): $URL"; fi
+            if [ -z "$URL" ]; then echo "ngrok log so far:"; tail -20 /tmp/tunnel-ngrok.log; echo "(ngrok pid $NG_PID alive: $(kill -0 $NG_PID 2>/dev/null && echo yes || echo no))"; kill $NG_PID 2>/dev/null; fi
+          else
+            echo "NGROK_AUTHTOKEN secret is empty; skipping ngrok."
+          fi
           # --- 1) localhost.run (keypair; anonymous is flaky) ---
-          echo "Trying localhost.run ..."
-          ssh-keygen -t ed25519 -N "" -f /tmp/lr_key -q
-          nohup ssh -N -i /tmp/lr_key -R 80:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes localhost.run > /tmp/tunnel-lr.log 2>&1 &
-          SSHPID=$!
-          URL=$(wait_for_url /tmp/tunnel-lr.log "localhost.run" || true)
-          if [ -n "$URL" ]; then echo "Tunnel URL (localhost.run): $URL"; fi
-          if [ -z "$URL" ]; then echo "localhost.run log so far:"; cat /tmp/tunnel-lr.log; echo "(ssh pid $SSHPID alive: $(kill -0 $SSHPID 2>/dev/null && echo yes || echo no))"; fi
+          if [ -z "$URL" ]; then
+            echo "Trying localhost.run ..."
+            ssh-keygen -t ed25519 -N "" -f /tmp/lr_key -q
+            nohup ssh -N -i /tmp/lr_key -R 80:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes localhost.run > /tmp/tunnel-lr.log 2>&1 &
+            SSHPID=$!
+            URL=$(wait_for_url /tmp/tunnel-lr.log "localhost.run" || true)
+            if [ -n "$URL" ]; then echo "Tunnel URL (localhost.run): $URL"; fi
+            if [ -z "$URL" ]; then echo "localhost.run log so far:"; cat /tmp/tunnel-lr.log; echo "(ssh pid $SSHPID alive: $(kill -0 $SSHPID 2>/dev/null && echo yes || echo no))"; fi
+          fi
           # --- 2) pinggy ---
           if [ -z "$URL" ]; then
             echo "localhost.run failed, killing ssh ($SSHPID) and trying pinggy ..."
@@ -113,9 +139,10 @@ jobs:
           fi
           if [ -z "$URL" ]; then
             echo "TUNNEL FAILED — logs:"
-            echo "--- localhost.run ---"; tail -20 /tmp/tunnel-lr.log
-            echo "--- pinggy ---"; tail -20 /tmp/tunnel-pinggy.log
-            echo "--- localtunnel ---"; tail -20 /tmp/tunnel-lt.log
+            echo "--- ngrok ---"; tail -20 /tmp/tunnel-ngrok.log 2>/dev/null || echo "(no ngrok log)"
+            echo "--- localhost.run ---"; tail -20 /tmp/tunnel-lr.log 2>/dev/null || echo "(no localhost.run log)"
+            echo "--- pinggy ---"; tail -20 /tmp/tunnel-pinggy.log 2>/dev/null || echo "(no pinggy log)"
+            echo "--- localtunnel ---"; tail -20 /tmp/tunnel-lt.log 2>/dev/null || echo "(no localtunnel log)"
             exit 1
           fi
           export TUNNEL_URL="$URL"
