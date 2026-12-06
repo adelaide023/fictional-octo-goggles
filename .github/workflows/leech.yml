@@ -322,29 +322,59 @@ jobs:
           t0 = time.time()
           msg = None
           with app:
+              # Prime the peer cache: a fresh in-memory client has never
+              # "met" the bot (9172490770), so resolve_peer() raises
+              # PEER_ID_INVALID for the PM chat id. Fetching dialogs
+              # caches every chat peer (bot PM + groups), after which
+              # get_messages / get_chat_history resolve fine.
+              try:
+                  _dialogs = list(app.get_dialogs(limit=100))
+                  print(f"Primed peer cache with {len(_dialogs)} dialogs", flush=True)
+              except Exception as e:
+                  print(f"get_dialogs priming failed: {e}", flush=True)
               try:
                   msg = app.get_messages(tg_chat, tg_msg)
               except Exception as e:
                   print(f"get_messages by id failed: {e}", flush=True)
                   msg = None
               if msg is None or not getattr(msg, "media", None):
-                  # Fallback: scan recent history for a media message whose
-                  # size (and name, when known) matches. This covers any
-                  # Bot API vs MTProto message-id mismatch.
-                  print("Falling back to recent-history scan...", flush=True)
-                  for m in app.get_chat_history(tg_chat, limit=50):
-                      media = getattr(m, m.media.value, None) if getattr(m, "media", None) else None
-                      if media is None:
-                          continue
-                      if want_size and getattr(media, "file_size", None) != want_size:
-                          continue
-                      if want_name and getattr(media, "file_name", "") != want_name:
-                          continue
-                      msg = m
-                      print(f"Found matching message id={m.id}", flush=True)
-                      break
+                  # Fallback 1: search by file name (finds the file no
+                  # matter how old it is in the chat).
+                  if want_name:
+                      try:
+                          print(f"Searching chat for {want_name!r}...", flush=True)
+                          for m in app.search_messages(tg_chat, query=want_name, limit=10):
+                              media = getattr(m, m.media.value, None) if getattr(m, "media", None) else None
+                              if media is None:
+                                  continue
+                              if want_size and getattr(media, "file_size", None) != want_size:
+                                  continue
+                              msg = m
+                              print(f"Found via search, message id={m.id}", flush=True)
+                              break
+                      except Exception as e:
+                          print(f"search_messages failed: {e}", flush=True)
               if msg is None or not getattr(msg, "media", None):
-                  raise SystemExit("Telegram file not found (by id or recent-history scan)")
+                  # Fallback 2: scan recent history for a media message
+                  # whose size (and name, when known) matches. This covers
+                  # any Bot API vs MTProto message-id mismatch.
+                  print("Falling back to recent-history scan...", flush=True)
+                  try:
+                      for m in app.get_chat_history(tg_chat, limit=200):
+                          media = getattr(m, m.media.value, None) if getattr(m, "media", None) else None
+                          if media is None:
+                              continue
+                          if want_size and getattr(media, "file_size", None) != want_size:
+                              continue
+                          if want_name and getattr(media, "file_name", "") != want_name:
+                              continue
+                          msg = m
+                          print(f"Found matching message id={m.id}", flush=True)
+                          break
+                  except Exception as e:
+                      print(f"history scan failed: {e}", flush=True)
+              if msg is None or not getattr(msg, "media", None):
+                  raise SystemExit("Telegram file not found (by id, search, or recent-history scan)")
               media = getattr(msg, msg.media.value)
               fname = getattr(media, "file_name", None) or want_name or f"tg_{tg_msg}"
               fname = fname.replace("/", "_")
