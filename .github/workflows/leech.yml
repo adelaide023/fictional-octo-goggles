@@ -6,6 +6,12 @@ name: Leech (over 500 MB only)
 # Telegram file (tg_chat_id + tg_message_id) for files the user replied
 # /leech to. Job ends as soon as upload finishes.
 # NEVER uses actions/upload-artifact (free account storage is only 500 MB).
+#
+# Live progress: when the bot triggers the run it passes status_chat_id +
+# status_message_id (the live status message in the requester's PM) and the
+# runner edits that message via the Bot API (BOT_TOKEN secret), throttled
+# ~5s, with % / speed / ETA — same style as the bot's local downloads.
+# If the status inputs are absent (manual run), progress edits are skipped.
 
 on:
   workflow_dispatch:
@@ -35,6 +41,22 @@ on:
         description: "Expected file size in bytes (used by the history-scan fallback)"
         required: false
         type: string
+      status_chat_id:
+        description: "Telegram chat id of the live status message to edit"
+        required: false
+        type: string
+      status_message_id:
+        description: "Message id of the live status message to edit"
+        required: false
+        type: string
+      file_size:
+        description: "Expected file size in bytes (for download progress)"
+        required: false
+        type: string
+      file_name:
+        description: "Expected file name (for download progress)"
+        required: false
+        type: string
 
 jobs:
   leech:
@@ -52,23 +74,205 @@ jobs:
           sudo apt-get install -y -qq aria2
           python3 -m pip install --quiet pyrogram tgcrypto
 
+      - name: Write progress helper
+        run: |
+          cat > progress_helper.py <<'PYEOF'
+          """Live Telegram status progress for the GitHub leech workflow.
+          Edits a status message via the Bot API (editMessageText), throttled
+          to ~5s. Safe no-op when token/chat/message is missing (manual runs).
+          Also usable as a CLI watcher: polls a directory for a growing file
+          and reports download progress (used while aria2 runs)."""
+          import html
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          EDIT_INTERVAL = 5.0
+
+
+          def fmt_bytes(n):
+              n = float(n)
+              for unit in ("B", "KB", "MB", "GB", "TB"):
+                  if n < 1024 or unit == "TB":
+                      return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+                  n /= 1024.0
+
+
+          def fmt_eta(sec):
+              if sec is None or sec < 0 or sec == float("inf"):
+                  return "—"
+              sec = int(sec)
+              if sec < 60:
+                  return f"{sec}s"
+              m, s = divmod(sec, 60)
+              if m < 60:
+                  return f"{m}m {s:02d}s"
+              h, m = divmod(m, 60)
+              return f"{h}h {m:02d}m"
+
+
+          def bar(pct, width=12):
+              filled = int(round(pct / 100 * width))
+              return "█" * filled + "░" * (width - filled)
+
+
+          class StatusEditor:
+              def __init__(self, token=None, chat_id=None, message_id=None,
+                           min_interval=EDIT_INTERVAL):
+                  self.token = token or os.environ.get("BOT_TOKEN") or ""
+                  self.chat_id = chat_id or os.environ.get("STATUS_CHAT_ID") or ""
+                  self.message_id = message_id or os.environ.get("STATUS_MESSAGE_ID") or ""
+                  self.min_interval = min_interval
+                  self._last = 0.0
+                  self.enabled = bool(self.token and self.chat_id and self.message_id)
+
+              def edit(self, text, force=False):
+                  if not self.enabled:
+                      return False
+                  now = time.time()
+                  if not force and now - self._last < self.min_interval:
+                      return False
+                  self._last = now
+                  url = f"https://api.telegram.org/bot{self.token}/editMessageText"
+                  body = json.dumps({
+                      "chat_id": int(self.chat_id),
+                      "message_id": int(self.message_id),
+                      "text": text,
+                      "parse_mode": "HTML",
+                      "disable_web_page_preview": True,
+                  }).encode()
+                  req = urllib.request.Request(url, data=body,
+                                               headers={"Content-Type": "application/json"})
+                  try:
+                      with urllib.request.urlopen(req, timeout=20) as resp:
+                          json.load(resp)
+                      return True
+                  except urllib.error.HTTPError as e:
+                      try:
+                          detail = e.read().decode(errors="replace")
+                      except Exception:
+                          detail = ""
+                      if "message is not modified" not in detail:
+                          print(f"status edit failed ({e.code}): {detail[:200]}", flush=True)
+                      return False
+                  except Exception as e:
+                      print(f"status edit failed: {e}", flush=True)
+                      return False
+
+
+          class Progress:
+              def __init__(self, editor, kind, fname, total=None):
+                  self.editor = editor
+                  self.kind = kind  # "dl" or "up"
+                  self.fname = fname
+                  self.total = total
+                  self.t0 = time.time()
+                  self.start_bytes = 0
+
+              def line(self, current):
+                  elapsed = max(time.time() - self.t0, 0.001)
+                  speed = max((current - self.start_bytes) / elapsed, 0)
+                  name = html.escape(self.fname)
+                  arrow = "⬇️" if self.kind == "dl" else "⬆️"
+                  verb = "Downloading" if self.kind == "dl" else "Uploading"
+                  if self.total:
+                      pct = min(current / self.total * 100, 100)
+                      eta = (self.total - current) / speed if speed > 0 else None
+                      return (f"{arrow} {verb} <code>{name}</code> — {pct:.0f}% • "
+                              f"{fmt_bytes(speed)}/s • ETA {fmt_eta(eta)}\n"
+                              f"<code>[{bar(pct)}]</code>")
+                  return (f"{arrow} {verb} <code>{name}</code> — {fmt_bytes(current)} • "
+                          f"{fmt_bytes(speed)}/s")
+
+              def update(self, current, force=False):
+                  self.editor.edit(self.line(current), force=force)
+
+
+          def _largest_file(directory):
+              best = None
+              best_size = -1
+              try:
+                  names = os.listdir(directory)
+              except Exception:
+                  return None, -1
+              for name in names:
+                  if name.endswith(".aria2"):
+                      continue
+                  path = os.path.join(directory, name)
+                  if not os.path.isfile(path):
+                      continue
+                  size = os.path.getsize(path)
+                  if size > best_size:
+                      best_size = size
+                      best = name
+              return best, best_size
+
+
+          def watch(directory, total, fname, kind="dl"):
+              """CLI mode: poll a growing file and report progress until killed."""
+              editor = StatusEditor()
+              if not editor.enabled:
+                  print("progress watch: no status target, exiting", flush=True)
+                  return
+              prog = Progress(editor, kind, fname or "file", total or None)
+              while True:
+                  _name, size = _largest_file(directory)
+                  if size >= 0:
+                      prog.update(size)
+                      if total and size >= total:
+                          prog.update(size, force=True)
+                          return
+                  time.sleep(5)
+
+
+          if __name__ == "__main__":
+              import argparse
+              ap = argparse.ArgumentParser()
+              ap.add_argument("--watch", required=True)
+              ap.add_argument("--total", type=int, default=0)
+              ap.add_argument("--name", default="file")
+              ap.add_argument("--kind", default="dl")
+              args = ap.parse_args()
+              watch(args.watch, args.total or None, args.name, args.kind)
+          PYEOF
+          python3 -c "import progress_helper; print('progress helper OK')"
+
       - name: Download with aria2
         if: ${{ inputs.url != '' }}
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          STATUS_CHAT_ID: ${{ inputs.status_chat_id }}
+          STATUS_MESSAGE_ID: ${{ inputs.status_message_id }}
+          FILE_SIZE: ${{ inputs.file_size }}
+          FILE_NAME: ${{ inputs.file_name }}
+          DL_URL: ${{ inputs.url }}
         run: |
           set -e
           mkdir -p dl
           cd dl
+          # Live progress: a background watcher polls the growing file and
+          # edits the Telegram status message every ~5s. Killed after the
+          # download loop; the proven aria2 command itself is unchanged.
+          TOTAL="${FILE_SIZE:-0}"
+          NAME="${FILE_NAME:-file}"
+          python3 ../progress_helper.py --watch . --total "$TOTAL" --name "$NAME" &
+          PROGRESS_PID=$!
           START=$(date +%s)
           OK=0
           for attempt in 1 2 3; do
             echo "Download attempt $attempt"
-            if aria2c -x16 -s16 -k1M --max-connection-per-server=16 --async-dns=false --console-log-level=warn --summary-interval=30 "${{ inputs.url }}"; then
+            if aria2c -x16 -s16 -k1M --max-connection-per-server=16 --async-dns=false --console-log-level=warn --summary-interval=30 "$DL_URL"; then
               OK=1
               break
             fi
             echo "Attempt $attempt failed, retrying in 10s..."
             sleep 10
           done
+          kill $PROGRESS_PID 2>/dev/null || true
+          wait $PROGRESS_PID 2>/dev/null || true
           if [ "$OK" != "1" ]; then echo "Download failed after 3 attempts"; exit 1; fi
           END=$(date +%s)
           echo "DOWNLOAD_SECONDS=$((END - START))"
@@ -88,10 +292,15 @@ jobs:
           TG_MESSAGE_ID: ${{ inputs.tg_message_id }}
           TG_FILE_NAME: ${{ inputs.tg_file_name }}
           TG_FILE_SIZE: ${{ inputs.tg_file_size }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          STATUS_CHAT_ID: ${{ inputs.status_chat_id }}
+          STATUS_MESSAGE_ID: ${{ inputs.status_message_id }}
         run: |
           mkdir -p dl
           python3 - <<'PYEOF'
-          import os, time
+          import os, sys, time
+          sys.path.insert(0, os.getcwd())
+          from progress_helper import StatusEditor, Progress
           import pyrogram.utils as _pyu
           # Pyrogram 2.2.11 rejects channel ids whose internal id exceeds
           # 2**31-1 (MIN_CHANNEL_ID = -1002147483647). Telegram now issues
@@ -140,10 +349,17 @@ jobs:
               fname = getattr(media, "file_name", None) or want_name or f"tg_{tg_msg}"
               fname = fname.replace("/", "_")
               path = os.path.join("dl", fname)
-              print(f"Downloading {fname} ({getattr(media, 'file_size', '?')} bytes) from chat {tg_chat} msg {msg.id}...", flush=True)
-              got = app.download_media(msg, file_name=path)
+              total = getattr(media, "file_size", None) or want_size or None
+              editor = StatusEditor()
+              prog = Progress(editor, "dl", fname, total)
+              print(f"Downloading {fname} ({total} bytes) from chat {tg_chat} msg {msg.id}...", flush=True)
+              def _cb(current, total_cb):
+                  prog.total = total_cb or prog.total
+                  prog.update(current)
+              got = app.download_media(msg, file_name=path, progress=_cb)
               print(f"Downloaded to {got} in {time.time()-t0:.0f}s", flush=True)
           size = os.path.getsize(path)
+          prog.update(size, force=True)
           print(f"FILE={fname} SIZE_BYTES={size}", flush=True)
           with open(os.environ["GITHUB_ENV"], "a") as f:
               f.write(f"FILE={fname}\n")
@@ -157,9 +373,14 @@ jobs:
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
           TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION }}
           TARGET_CHAT_ID: ${{ inputs.chat_id || secrets.TARGET_CHAT_ID }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          STATUS_CHAT_ID: ${{ inputs.status_chat_id }}
+          STATUS_MESSAGE_ID: ${{ inputs.status_message_id }}
         run: |
           python3 - <<'PYEOF'
-          import os, time
+          import os, sys, time
+          sys.path.insert(0, os.getcwd())
+          from progress_helper import StatusEditor, Progress
           import pyrogram.utils as _pyu
           # Pyrogram 2.2.11 rejects channel ids whose internal id exceeds
           # 2**31-1 (MIN_CHANNEL_ID = -1002147483647). Telegram now issues
@@ -176,13 +397,20 @@ jobs:
           path = os.path.join("dl", fname)
           size = os.path.getsize(path)
           print(f"Uploading {fname} ({size} bytes, {size/1024/1024:.0f} MB) to chat {target}", flush=True)
+          editor = StatusEditor()
+          prog = Progress(editor, "up", fname, size)
           app = Client("gh-leech", api_id=api_id, api_hash=api_hash,
                        session_string=session, in_memory=True)
           t0 = time.time()
+          def _cb(current, total):
+              prog.total = total or prog.total
+              prog.update(current)
           with app:
               app.send_document(target, path,
-                                caption=f"Leeched via GitHub Actions: {fname} ({size/1024/1024:.0f} MB)")
+                                caption=f"Leeched via GitHub Actions: {fname} ({size/1024/1024:.0f} MB)",
+                                progress=_cb)
           print(f"UPLOAD_SECONDS={time.time() - t0:.0f}", flush=True)
+          editor.edit("✅ GitHub se download + upload ho gaya — ab bot file tumhare PM me bhej raha hai…", force=True)
           PYEOF
 
       - name: Done
