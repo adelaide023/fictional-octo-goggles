@@ -56,8 +56,10 @@ jobs:
           # A candidate URL is only accepted if it actually answers as Ollama
           # (/api/tags returns JSON with "models"). This rejects look-alike
           # links such as localhost.run's admin page (admin.localhost.run).
+          # The Bypass-Tunnel-Reminder header skips localtunnel's interstitial
+          # page; other providers ignore the unknown header.
           validate_url() {
-            curl -fsS --max-time 30 "$1/api/tags" 2>/dev/null | grep -q '"models"'
+            curl -fsS --max-time 30 -H "Bypass-Tunnel-Reminder: true" "$1/api/tags" 2>/dev/null | grep -q '"models"'
           }
           find_url() {
             # $1 = log file, $2 = provider suffix
@@ -79,14 +81,23 @@ jobs:
             return 1
           }
           URL=""
-          # --- 1) localhost.run (needs an SSH keypair; anonymous is flaky) ---
-          echo "Trying localhost.run ..."
-          ssh-keygen -t ed25519 -N "" -f /tmp/lr_key -q
-          nohup ssh -N -i /tmp/lr_key -R 80:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes localhost.run > /tmp/tunnel-lr.log 2>&1 &
-          SSHPID=$!
-          URL=$(wait_for_url /tmp/tunnel-lr.log "localhost.run" || true)
-          if [ -n "$URL" ]; then echo "Tunnel up via localhost.run: $URL"; fi
-          # --- 2) pinggy ---
+          # --- 1) localtunnel (most reliable URL capture) ---
+          echo "Trying localtunnel ..."
+          nohup npx --yes localtunnel --port 11434 > /tmp/tunnel-lt.log 2>&1 &
+          LT_PID=$!
+          URL=$(wait_for_url /tmp/tunnel-lt.log "loca.lt" || true)
+          if [ -n "$URL" ]; then echo "Tunnel up via localtunnel: $URL"; fi
+          # --- 2) localhost.run (needs an SSH keypair; anonymous is flaky) ---
+          if [ -z "$URL" ]; then
+            echo "localtunnel failed, killing it ($LT_PID) and trying localhost.run ..."
+            kill $LT_PID 2>/dev/null; sleep 2
+            ssh-keygen -t ed25519 -N "" -f /tmp/lr_key -q
+            nohup ssh -N -i /tmp/lr_key -R 80:localhost:11434 -o StrictHostKeyChecking=no -o BatchMode=yes -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes localhost.run > /tmp/tunnel-lr.log 2>&1 &
+            SSHPID=$!
+            URL=$(wait_for_url /tmp/tunnel-lr.log "localhost.run" || true)
+            if [ -n "$URL" ]; then echo "Tunnel up via localhost.run: $URL"; fi
+          fi
+          # --- 3) pinggy ---
           if [ -z "$URL" ]; then
             echo "localhost.run failed, killing ssh ($SSHPID) and trying pinggy ..."
             kill $SSHPID 2>/dev/null; sleep 2
@@ -95,20 +106,11 @@ jobs:
             URL=$(wait_for_url /tmp/tunnel-pinggy.log "pinggy.link" || true)
             if [ -n "$URL" ]; then echo "Tunnel up via pinggy: $URL"; fi
           fi
-          # --- 3) localtunnel (npx) ---
-          if [ -z "$URL" ]; then
-            echo "pinggy failed, killing ssh ($SSHPID) and trying localtunnel ..."
-            kill $SSHPID 2>/dev/null; sleep 2
-            nohup npx --yes localtunnel --port 11434 > /tmp/tunnel-lt.log 2>&1 &
-            LT_PID=$!
-            URL=$(wait_for_url /tmp/tunnel-lt.log "loca.lt" || true)
-            if [ -n "$URL" ]; then echo "Tunnel up via localtunnel: $URL"; fi
-          fi
           if [ -z "$URL" ]; then
             echo "TUNNEL FAILED — logs:"
+            echo "--- localtunnel ---"; tail -30 /tmp/tunnel-lt.log
             echo "--- localhost.run ---"; tail -30 /tmp/tunnel-lr.log
             echo "--- pinggy ---"; tail -30 /tmp/tunnel-pinggy.log
-            echo "--- localtunnel ---"; tail -30 /tmp/tunnel-lt.log
             exit 1
           fi
           export TUNNEL_URL="$URL"
