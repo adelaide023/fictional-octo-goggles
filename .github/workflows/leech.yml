@@ -69,6 +69,13 @@ jobs:
         run: |
           python3 - <<'PYEOF'
           import os, time
+          import pyrogram.utils as _pyu
+          # Pyrogram 2.2.11 rejects channel ids whose internal id exceeds
+          # 2**31-1 (MIN_CHANNEL_ID = -1002147483647). Telegram now issues
+          # larger ids (dump channel is -1005958170459). Widen the range so
+          # resolve_peer() accepts it; GetChannels(access_hash=0) then
+          # resolves it because the user is a member of the channel.
+          _pyu.MIN_CHANNEL_ID = -10099999999999
           from pyrogram import Client
           api_id = int(os.environ["TELEGRAM_API_ID"])
           api_hash = os.environ["TELEGRAM_API_HASH"]
